@@ -73,6 +73,41 @@ npm run deploy
 
 ---
 
+## Testing & Static Analysis
+
+The library includes automated testing infrastructure and a Rholang static analyzer.
+
+### Run Tests
+
+```bash
+npm test
+```
+
+Runs 4 test suites (101 tests total):
+- **Structure tests** — verifies all templates have required files and README sections
+- **Syntax validation** — runs static analyzer on all contracts + negative fixtures
+- **Invariant verification** — confirms correctness documentation and API coverage
+- **Deploy script tests** — validates proto3 serialization and signing algorithm
+
+### Static Analyzer
+
+```bash
+# Offline analysis (no network required)
+npm run validate
+
+# With on-chain syntax validation via ASI:Chain DevNet
+npm run validate:online
+```
+
+The analyzer checks for:
+- Channel linearity violations (state consumed but not restored)
+- Nested `for` that should be JOINs (race condition risk)
+- Banned DevNet patterns (`Some`/`None`, `let...in`, `Set()`/`Map()`)
+- Event format consistency
+- Registry publication without `bundle+` wrapping
+
+---
+
 ## Verification
 
 Every deploy script writes a `deployment.json` with the deploy ID, block number, and status. Verify any deployment:

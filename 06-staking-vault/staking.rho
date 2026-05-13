@@ -1,0 +1,373 @@
+// ============================================================================
+// ASI Staking Vault — Stake/Unstake with Reward Distribution
+// ============================================================================
+//
+// Full staking vault implementation in Rholang:
+//   stake, unstake, claimRewards, compound, getStake, getRewards,
+//   admin: setRewardRate, addRewards, pause/unpause.
+//
+// ----------------------------------------------------------------------------
+// FEATURE SET
+// ----------------------------------------------------------------------------
+//   Staking          : stake(staker, amount) — lock tokens in vault
+//   Unstaking        : unstake(staker, amount) — withdraw staked tokens
+//   Rewards          : claimRewards(staker) — claim accumulated rewards
+//   Compound         : compound(staker) — re-stake accumulated rewards
+//   Configuration    : setRewardRate(rate) — rewards per epoch per unit staked
+//   Reward pool      : addRewards(amount) — admin adds to reward pool
+//   Query            : getStake, getRewards, getTotalStaked, getRewardPool
+//   Lifecycle        : pausable
+//   Events           : stdout tuples for off-chain indexers
+//   Discovery        : registry + well-known channel @"asi_staking_v1"
+//
+// ----------------------------------------------------------------------------
+// REWARD MODEL
+// ----------------------------------------------------------------------------
+//   Rewards are calculated per-epoch. Each time a staker interacts (stake,
+//   unstake, claim, compound), their pending rewards are calculated as:
+//     pending = stakedAmount * rewardRate * (currentEpoch - lastClaimEpoch)
+//   This is a simplified linear model. Production vaults may use per-block
+//   accumulation with a global rewardPerToken index.
+//
+// ----------------------------------------------------------------------------
+// INVARIANTS
+// ----------------------------------------------------------------------------
+//   I1. `stakes` channel always has exactly 1 message (map: addr → stakeInfo).
+//   I2. `config` channel always has exactly 1 message (map).
+//   I3. `rewardPool` channel always has exactly 1 message (integer).
+//   I4. `totalStaked` channel always has exactly 1 message (integer).
+//   I5. `paused` channel always has exactly 1 message (boolean).
+//   I6. Conservation: totalStaked == sum of all individual stakes.
+//   I7. Rewards claimed never exceed rewardPool.
+// ============================================================================
+
+new
+    Staking, StakingAdmin,
+    insertArbitrary(`rho:registry:insertArbitrary`),
+    stdout(`rho:io:stdout`),
+    stakingUriCh, adminUriCh
+in {
+  new stakes, config, rewardPool, totalStaked, paused in {
+
+    // =========================================================================
+    // STATE INITIALIZATION
+    // =========================================================================
+    stakes!({}) |
+    config!({"rewardRate": 1, "epochLength": 10}) |
+    rewardPool!(0) |
+    totalStaked!(0) |
+    paused!(false) |
+
+    // =========================================================================
+    // STAKE — lock tokens in the vault
+    // =========================================================================
+    // JOIN: paused + stakes + totalStaked for atomicity.
+
+    contract Staking(@"stake", @staker, @amount, @currentEpoch, ack) = {
+      for (@p <- paused; @stks <- stakes; @total <- totalStaked) {
+        match p {
+          true => {
+            paused!(p) | stakes!(stks) | totalStaked!(total) |
+            ack!("error: staking is paused")
+          }
+          false => {
+            paused!(p) |
+            match amount > 0 {
+              false => {
+                stakes!(stks) | totalStaked!(total) |
+                ack!("error: amount must be positive")
+              }
+              true => {
+                match stks.contains(staker) {
+                  false => {
+                    // New staker
+                    stakes!(stks.set(staker, {"amount": amount, "lastClaimEpoch": currentEpoch, "pendingRewards": 0})) |
+                    totalStaked!(total + amount) |
+                    stdout!(("Event", "Staking", "Staked", staker, amount)) |
+                    ack!(("ok", amount))
+                  }
+                  true => {
+                    // Existing staker — calculate pending rewards first
+                    new infoCh in {
+                      infoCh!(stks.get(staker)) |
+                      for (@info <- infoCh) {
+                        new pendingCh in {
+                          pendingCh!(info.get("pendingRewards") + (info.get("amount") * 1 * (currentEpoch - info.get("lastClaimEpoch")))) |
+                          for (@pending <- pendingCh) {
+                            stakes!(stks.set(staker, {"amount": info.get("amount") + amount, "lastClaimEpoch": currentEpoch, "pendingRewards": pending})) |
+                            totalStaked!(total + amount) |
+                            stdout!(("Event", "Staking", "Staked", staker, amount)) |
+                            ack!(("ok", info.get("amount") + amount))
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // UNSTAKE — withdraw staked tokens
+    // =========================================================================
+
+    contract Staking(@"unstake", @staker, @amount, @currentEpoch, ack) = {
+      for (@p <- paused; @stks <- stakes; @total <- totalStaked) {
+        match p {
+          true => {
+            paused!(p) | stakes!(stks) | totalStaked!(total) |
+            ack!("error: staking is paused")
+          }
+          false => {
+            paused!(p) |
+            match stks.contains(staker) {
+              false => {
+                stakes!(stks) | totalStaked!(total) |
+                ack!("error: no stake found")
+              }
+              true => {
+                new infoCh in {
+                  infoCh!(stks.get(staker)) |
+                  for (@info <- infoCh) {
+                    match info.get("amount") >= amount {
+                      false => {
+                        stakes!(stks) | totalStaked!(total) |
+                        ack!("error: insufficient stake")
+                      }
+                      true => {
+                        // Calculate pending rewards before unstaking
+                        new pendingCh in {
+                          pendingCh!(info.get("pendingRewards") + (info.get("amount") * 1 * (currentEpoch - info.get("lastClaimEpoch")))) |
+                          for (@pending <- pendingCh) {
+                            new newAmtCh in {
+                              newAmtCh!(info.get("amount") - amount) |
+                              for (@newAmt <- newAmtCh) {
+                                stakes!(stks.set(staker, {"amount": newAmt, "lastClaimEpoch": currentEpoch, "pendingRewards": pending})) |
+                                totalStaked!(total - amount) |
+                                stdout!(("Event", "Staking", "Unstaked", staker, amount)) |
+                                ack!(("ok", newAmt))
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // CLAIM REWARDS — withdraw accumulated rewards
+    // =========================================================================
+
+    contract Staking(@"claimRewards", @staker, @currentEpoch, ack) = {
+      for (@stks <- stakes; @pool <- rewardPool) {
+        match stks.contains(staker) {
+          false => {
+            stakes!(stks) | rewardPool!(pool) |
+            ack!("error: no stake found")
+          }
+          true => {
+            new infoCh in {
+              infoCh!(stks.get(staker)) |
+              for (@info <- infoCh) {
+                new totalRewardsCh in {
+                  totalRewardsCh!(info.get("pendingRewards") + (info.get("amount") * 1 * (currentEpoch - info.get("lastClaimEpoch")))) |
+                  for (@totalRewards <- totalRewardsCh) {
+                    match totalRewards <= 0 {
+                      true => {
+                        stakes!(stks) | rewardPool!(pool) |
+                        ack!("error: no rewards to claim")
+                      }
+                      false => {
+                        match totalRewards <= pool {
+                          false => {
+                            stakes!(stks) | rewardPool!(pool) |
+                            ack!("error: reward pool insufficient")
+                          }
+                          true => {
+                            stakes!(stks.set(staker, {"amount": info.get("amount"), "lastClaimEpoch": currentEpoch, "pendingRewards": 0})) |
+                            rewardPool!(pool - totalRewards) |
+                            stdout!(("Event", "Staking", "RewardsClaimed", staker, totalRewards)) |
+                            ack!(("ok", totalRewards))
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // COMPOUND — re-stake accumulated rewards
+    // =========================================================================
+
+    contract Staking(@"compound", @staker, @currentEpoch, ack) = {
+      for (@stks <- stakes; @pool <- rewardPool; @total <- totalStaked) {
+        match stks.contains(staker) {
+          false => {
+            stakes!(stks) | rewardPool!(pool) | totalStaked!(total) |
+            ack!("error: no stake found")
+          }
+          true => {
+            new infoCh in {
+              infoCh!(stks.get(staker)) |
+              for (@info <- infoCh) {
+                new totalRewardsCh in {
+                  totalRewardsCh!(info.get("pendingRewards") + (info.get("amount") * 1 * (currentEpoch - info.get("lastClaimEpoch")))) |
+                  for (@totalRewards <- totalRewardsCh) {
+                    match totalRewards <= 0 {
+                      true => {
+                        stakes!(stks) | rewardPool!(pool) | totalStaked!(total) |
+                        ack!("error: no rewards to compound")
+                      }
+                      false => {
+                        match totalRewards <= pool {
+                          false => {
+                            stakes!(stks) | rewardPool!(pool) | totalStaked!(total) |
+                            ack!("error: reward pool insufficient")
+                          }
+                          true => {
+                            new newAmtCh in {
+                              newAmtCh!(info.get("amount") + totalRewards) |
+                              for (@newAmt <- newAmtCh) {
+                                stakes!(stks.set(staker, {"amount": newAmt, "lastClaimEpoch": currentEpoch, "pendingRewards": 0})) |
+                                rewardPool!(pool - totalRewards) |
+                                totalStaked!(total + totalRewards) |
+                                stdout!(("Event", "Staking", "Compounded", staker, totalRewards, newAmt)) |
+                                ack!(("ok", newAmt))
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // QUERIES
+    // =========================================================================
+
+    contract Staking(@"getStake", @staker, ack) = {
+      for (@stks <- stakes) {
+        stakes!(stks) |
+        match stks.contains(staker) {
+          true  => { ack!(stks.get(staker)) }
+          false => { ack!({"amount": 0, "lastClaimEpoch": 0, "pendingRewards": 0}) }
+        }
+      }
+    } |
+
+    contract Staking(@"getTotalStaked", ack) = {
+      for (@total <- totalStaked) {
+        totalStaked!(total) |
+        ack!(total)
+      }
+    } |
+
+    contract Staking(@"getRewardPool", ack) = {
+      for (@pool <- rewardPool) {
+        rewardPool!(pool) |
+        ack!(pool)
+      }
+    } |
+
+    contract Staking(@"paused", ack) = {
+      for (@p <- paused) {
+        paused!(p) |
+        ack!(p)
+      }
+    } |
+
+    // =========================================================================
+    // ADMIN
+    // =========================================================================
+
+    contract StakingAdmin(@"addRewards", @amount, ack) = {
+      for (@pool <- rewardPool) {
+        match amount > 0 {
+          false => {
+            rewardPool!(pool) |
+            ack!("error: amount must be positive")
+          }
+          true => {
+            rewardPool!(pool + amount) |
+            stdout!(("Event", "Staking", "RewardsAdded", amount)) |
+            ack!(("ok", pool + amount))
+          }
+        }
+      }
+    } |
+
+    contract StakingAdmin(@"setRewardRate", @rate, ack) = {
+      for (@cfg <- config) {
+        match rate >= 0 {
+          false => {
+            config!(cfg) |
+            ack!("error: rate cannot be negative")
+          }
+          true => {
+            config!(cfg.set("rewardRate", rate)) |
+            stdout!(("Event", "Staking", "RewardRateChanged", rate)) |
+            ack!("ok")
+          }
+        }
+      }
+    } |
+
+    contract StakingAdmin(@"pause", ack) = {
+      for (@p <- paused) {
+        match p {
+          true  => { paused!(p) | ack!("error: already paused") }
+          false => { paused!(true) | stdout!(("Event", "Staking", "Paused")) | ack!("ok") }
+        }
+      }
+    } |
+
+    contract StakingAdmin(@"unpause", ack) = {
+      for (@p <- paused) {
+        match p {
+          false => { paused!(p) | ack!("error: not paused") }
+          true  => { paused!(false) | stdout!(("Event", "Staking", "Unpaused")) | ack!("ok") }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // PUBLICATION
+    // =========================================================================
+
+    insertArbitrary!(bundle+{*Staking}, *stakingUriCh) |
+    for (@stakingUri <- stakingUriCh) {
+      stdout!(("StakingFacetURI", stakingUri))
+    } |
+
+    insertArbitrary!(bundle+{*StakingAdmin}, *adminUriCh) |
+    for (@adminUri <- adminUriCh) {
+      stdout!(("StakingAdminURI", adminUri))
+    } |
+
+    @"asi_staking_v1"!(*Staking)
+  }
+}

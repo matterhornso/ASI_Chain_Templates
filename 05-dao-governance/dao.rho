@@ -1,0 +1,418 @@
+// ============================================================================
+// ASI DAO — Governance Contract for ASI:Chain DevNet
+// ============================================================================
+//
+// Full DAO governance implementation in Rholang:
+//   createProposal, vote (token-weighted), execute, cancel,
+//   getProposal, getVoteWeight, setQuorum, setVotingPeriod.
+//
+// ----------------------------------------------------------------------------
+// FEATURE SET
+// ----------------------------------------------------------------------------
+//   Proposals        : createProposal(proposer, title, description, action)
+//   Voting           : vote(voter, proposalId, support) — token-weighted
+//   Execution        : execute(proposalId) — after voting period + quorum met
+//   Cancellation     : cancel(proposer, proposalId) — only by proposer, before end
+//   States           : pending → active → succeeded/defeated → executed
+//   Quorum           : configurable minimum vote weight required
+//   Timelock         : voting period (block-based) before execution
+//   Token weights    : registerVoter(addr, weight) — admin sets voting power
+//   Query            : getProposal, getVoteWeight, getConfig, getProposalCount
+//   Events           : stdout tuples for off-chain indexers
+//   Discovery        : registry + well-known channel @"asi_dao_v1"
+//
+// ----------------------------------------------------------------------------
+// PROPOSAL STATES
+// ----------------------------------------------------------------------------
+//   "pending"   → created, voting not yet started (startBlock not reached)
+//   "active"    → voting in progress
+//   "succeeded" → voting ended, forVotes > againstVotes, quorum met
+//   "defeated"  → voting ended, failed quorum or more against
+//   "executed"  → action carried out
+//   "cancelled" → proposer cancelled before end
+//
+// ----------------------------------------------------------------------------
+// INVARIANTS
+// ----------------------------------------------------------------------------
+//   I1. `proposals` channel always has exactly 1 message (map).
+//   I2. `voters` channel always has exactly 1 message (map: addr → weight).
+//   I3. `config` channel always has exactly 1 message (map).
+//   I4. `nextId` channel always has exactly 1 message (integer ≥ 1).
+//   I5. Each voter can only vote once per proposal.
+//   I6. Quorum: total votes cast >= config.quorum for proposal to succeed.
+//   I7. A proposal can only be executed once and only if succeeded.
+// ============================================================================
+
+new
+    DAO, DAOAdmin,
+    insertArbitrary(`rho:registry:insertArbitrary`),
+    stdout(`rho:io:stdout`),
+    daoUriCh, adminUriCh
+in {
+  new proposals, voters, config, nextId in {
+
+    // =========================================================================
+    // STATE INITIALIZATION
+    // =========================================================================
+    proposals!({}) |
+    voters!({}) |
+    config!({"quorum": 100, "votingPeriod": 50, "proposalThreshold": 10}) |
+    nextId!(1) |
+
+    // =========================================================================
+    // ADMIN — REGISTER VOTER (set voting weight)
+    // =========================================================================
+
+    contract DAOAdmin(@"registerVoter", @addr, @weight, ack) = {
+      for (@vMap <- voters) {
+        match weight >= 0 {
+          false => {
+            voters!(vMap) |
+            ack!("error: weight cannot be negative")
+          }
+          true => {
+            voters!(vMap.set(addr, weight)) |
+            stdout!(("Event", "DAO", "VoterRegistered", addr, weight)) |
+            ack!("ok")
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // ADMIN — CONFIGURATION
+    // =========================================================================
+
+    contract DAOAdmin(@"setQuorum", @newQuorum, ack) = {
+      for (@cfg <- config) {
+        match newQuorum > 0 {
+          false => {
+            config!(cfg) |
+            ack!("error: quorum must be positive")
+          }
+          true => {
+            config!(cfg.set("quorum", newQuorum)) |
+            stdout!(("Event", "DAO", "QuorumChanged", newQuorum)) |
+            ack!("ok")
+          }
+        }
+      }
+    } |
+
+    contract DAOAdmin(@"setVotingPeriod", @newPeriod, ack) = {
+      for (@cfg <- config) {
+        match newPeriod > 0 {
+          false => {
+            config!(cfg) |
+            ack!("error: voting period must be positive")
+          }
+          true => {
+            config!(cfg.set("votingPeriod", newPeriod)) |
+            stdout!(("Event", "DAO", "VotingPeriodChanged", newPeriod)) |
+            ack!("ok")
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // CREATE PROPOSAL
+    // =========================================================================
+    // Proposer must have weight >= proposalThreshold.
+
+    contract DAO(@"createProposal", @proposer, @title, @description, @action, @startBlock, ack) = {
+      for (@vMap <- voters; @cfg <- config; @props <- proposals; @id <- nextId) {
+        match vMap.contains(proposer) {
+          false => {
+            voters!(vMap) | config!(cfg) | proposals!(props) | nextId!(id) |
+            ack!("error: proposer not registered")
+          }
+          true => {
+            new weightCh in {
+              weightCh!(vMap.get(proposer)) |
+              for (@w <- weightCh) {
+                match w >= cfg.get("proposalThreshold") {
+                  false => {
+                    voters!(vMap) | config!(cfg) | proposals!(props) | nextId!(id) |
+                    ack!("error: insufficient voting weight to propose")
+                  }
+                  true => {
+                    new proposalCh in {
+                      proposalCh!({
+                        "title": title,
+                        "description": description,
+                        "action": action,
+                        "proposer": proposer,
+                        "startBlock": startBlock,
+                        "endBlock": startBlock + cfg.get("votingPeriod"),
+                        "forVotes": 0,
+                        "againstVotes": 0,
+                        "voters": [],
+                        "status": "active",
+                        "executed": false
+                      }) |
+                      for (@proposal <- proposalCh) {
+                        voters!(vMap) | config!(cfg) |
+                        proposals!(props.set(id, proposal)) |
+                        nextId!(id + 1) |
+                        stdout!(("Event", "DAO", "ProposalCreated", id, proposer, title)) |
+                        ack!(("ok", id))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // VOTE — token-weighted voting
+    // =========================================================================
+
+    contract DAO(@"vote", @voter, @proposalId, @support, @currentBlock, ack) = {
+      for (@vMap <- voters; @props <- proposals) {
+        match vMap.contains(voter) {
+          false => {
+            voters!(vMap) | proposals!(props) |
+            ack!("error: voter not registered")
+          }
+          true => {
+            match props.contains(proposalId) {
+              false => {
+                voters!(vMap) | proposals!(props) |
+                ack!("error: proposal not found")
+              }
+              true => {
+                new pCh in {
+                  pCh!(props.get(proposalId)) |
+                  for (@p <- pCh) {
+                    match p.get("status") == "active" {
+                      false => {
+                        voters!(vMap) | proposals!(props) |
+                        ack!("error: proposal not active")
+                      }
+                      true => {
+                        match currentBlock >= p.get("startBlock") {
+                          false => {
+                            voters!(vMap) | proposals!(props) |
+                            ack!("error: voting not started")
+                          }
+                          true => {
+                            match currentBlock <= p.get("endBlock") {
+                              false => {
+                                voters!(vMap) | proposals!(props) |
+                                ack!("error: voting period ended")
+                              }
+                              true => {
+                                match p.get("voters").contains(voter) {
+                                  true => {
+                                    voters!(vMap) | proposals!(props) |
+                                    ack!("error: already voted")
+                                  }
+                                  false => {
+                                    new weightCh in {
+                                      weightCh!(vMap.get(voter)) |
+                                      for (@weight <- weightCh) {
+                                        new updatedCh in {
+                                          match support {
+                                            true => {
+                                              updatedCh!(p.set("forVotes", p.get("forVotes") + weight).set("voters", p.get("voters") ++ [voter]))
+                                            }
+                                            false => {
+                                              updatedCh!(p.set("againstVotes", p.get("againstVotes") + weight).set("voters", p.get("voters") ++ [voter]))
+                                            }
+                                          } |
+                                          for (@updated <- updatedCh) {
+                                            voters!(vMap) |
+                                            proposals!(props.set(proposalId, updated)) |
+                                            stdout!(("Event", "DAO", "Voted", proposalId, voter, support, weight)) |
+                                            ack!(("ok", weight))
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // EXECUTE — execute a succeeded proposal
+    // =========================================================================
+
+    contract DAO(@"execute", @proposalId, @currentBlock, ack) = {
+      for (@props <- proposals; @cfg <- config) {
+        match props.contains(proposalId) {
+          false => {
+            proposals!(props) | config!(cfg) |
+            ack!("error: proposal not found")
+          }
+          true => {
+            new pCh in {
+              pCh!(props.get(proposalId)) |
+              for (@p <- pCh) {
+                match p.get("executed") {
+                  true => {
+                    proposals!(props) | config!(cfg) |
+                    ack!("error: already executed")
+                  }
+                  false => {
+                    match currentBlock > p.get("endBlock") {
+                      false => {
+                        proposals!(props) | config!(cfg) |
+                        ack!("error: voting period not ended")
+                      }
+                      true => {
+                        // Check quorum and outcome
+                        new totalVotesCh in {
+                          totalVotesCh!(p.get("forVotes") + p.get("againstVotes")) |
+                          for (@totalVotes <- totalVotesCh) {
+                            match totalVotes >= cfg.get("quorum") {
+                              false => {
+                                // Quorum not met — defeated
+                                proposals!(props.set(proposalId, p.set("status", "defeated"))) |
+                                config!(cfg) |
+                                stdout!(("Event", "DAO", "ProposalDefeated", proposalId, "quorum not met")) |
+                                ack!("defeated: quorum not met")
+                              }
+                              true => {
+                                match p.get("forVotes") > p.get("againstVotes") {
+                                  false => {
+                                    proposals!(props.set(proposalId, p.set("status", "defeated"))) |
+                                    config!(cfg) |
+                                    stdout!(("Event", "DAO", "ProposalDefeated", proposalId, "more against")) |
+                                    ack!("defeated: more against votes")
+                                  }
+                                  true => {
+                                    proposals!(props.set(proposalId, p.set("status", "executed").set("executed", true))) |
+                                    config!(cfg) |
+                                    stdout!(("Event", "DAO", "ProposalExecuted", proposalId, p.get("action"))) |
+                                    ack!(("executed", p.get("action")))
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // CANCEL — proposer can cancel before voting ends
+    // =========================================================================
+
+    contract DAO(@"cancel", @caller, @proposalId, ack) = {
+      for (@props <- proposals) {
+        match props.contains(proposalId) {
+          false => {
+            proposals!(props) |
+            ack!("error: proposal not found")
+          }
+          true => {
+            new pCh in {
+              pCh!(props.get(proposalId)) |
+              for (@p <- pCh) {
+                match caller == p.get("proposer") {
+                  false => {
+                    proposals!(props) |
+                    ack!("error: only proposer can cancel")
+                  }
+                  true => {
+                    match p.get("status") == "active" {
+                      false => {
+                        proposals!(props) |
+                        ack!("error: can only cancel active proposals")
+                      }
+                      true => {
+                        proposals!(props.set(proposalId, p.set("status", "cancelled"))) |
+                        stdout!(("Event", "DAO", "ProposalCancelled", proposalId)) |
+                        ack!("ok")
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // QUERIES
+    // =========================================================================
+
+    contract DAO(@"getProposal", @proposalId, ack) = {
+      for (@props <- proposals) {
+        proposals!(props) |
+        match props.contains(proposalId) {
+          true  => { ack!(props.get(proposalId)) }
+          false => { ack!("error: not found") }
+        }
+      }
+    } |
+
+    contract DAO(@"getVoteWeight", @addr, ack) = {
+      for (@vMap <- voters) {
+        voters!(vMap) |
+        match vMap.contains(addr) {
+          true  => { ack!(vMap.get(addr)) }
+          false => { ack!(0) }
+        }
+      }
+    } |
+
+    contract DAO(@"getConfig", ack) = {
+      for (@cfg <- config) {
+        config!(cfg) |
+        ack!(cfg)
+      }
+    } |
+
+    contract DAO(@"getProposalCount", ack) = {
+      for (@id <- nextId) {
+        nextId!(id) |
+        ack!(id - 1)
+      }
+    } |
+
+    // =========================================================================
+    // PUBLICATION
+    // =========================================================================
+
+    insertArbitrary!(bundle+{*DAO}, *daoUriCh) |
+    for (@daoUri <- daoUriCh) {
+      stdout!(("DAOFacetURI", daoUri))
+    } |
+
+    insertArbitrary!(bundle+{*DAOAdmin}, *adminUriCh) |
+    for (@adminUri <- adminUriCh) {
+      stdout!(("DAOAdminURI", adminUri))
+    } |
+
+    @"asi_dao_v1"!(*DAO)
+  }
+}

@@ -1,0 +1,322 @@
+// ============================================================================
+// ASI Payment Splitter — Revenue Share Contract for ASI:Chain DevNet
+// ============================================================================
+//
+// Full payment splitter implementation in Rholang:
+//   addPayee, deposit, withdraw, getShares, getBalance, getOwed,
+//   lock (make shares immutable), admin controls.
+//
+// ----------------------------------------------------------------------------
+// FEATURE SET
+// ----------------------------------------------------------------------------
+//   Payee mgmt       : addPayee(addr, shares) — register with share weight
+//   Deposits         : deposit(amount) — add funds to the pool
+//   Withdrawal       : withdraw(payee) — claim proportional share
+//   Locking          : lock() — make shares immutable (no more addPayee)
+//   Query            : getShares, getBalance, getOwed, getTotalShares,
+//                      getTotalDeposited, isLocked
+//   Events           : stdout tuples for off-chain indexers
+//   Discovery        : registry + well-known channel @"asi_splitter_v1"
+//
+// ----------------------------------------------------------------------------
+// REVENUE DISTRIBUTION MODEL
+// ----------------------------------------------------------------------------
+//   Each payee has a share weight. When funds are deposited, each payee's
+//   owed amount increases proportionally:
+//     payeeOwed += depositAmount × (payeeShares / totalShares)
+//
+//   Withdrawal pays out the full owed amount and resets to 0.
+//   This is a "pull" model — payees withdraw their own funds.
+//
+// ----------------------------------------------------------------------------
+// INVARIANTS
+// ----------------------------------------------------------------------------
+//   I1. `payees` channel always has exactly 1 message (map: addr → shares).
+//   I2. `balances` channel always has exactly 1 message (map: addr → owed).
+//   I3. `pool` channel always has exactly 1 message (integer — unallocated).
+//   I4. `totalShares` channel always has exactly 1 message (integer).
+//   I5. `totalDeposited` channel always has exactly 1 message (integer).
+//   I6. `locked` channel always has exactly 1 message (boolean).
+//   I7. Conservation: totalDeposited == sum(all withdrawals) + sum(all owed).
+//   I8. After lock, payee set and shares are immutable.
+// ============================================================================
+
+new
+    Splitter, SplitterAdmin,
+    insertArbitrary(`rho:registry:insertArbitrary`),
+    stdout(`rho:io:stdout`),
+    splitterUriCh, adminUriCh
+in {
+  new payees, balances, pool, totalShares, totalDeposited, locked in {
+
+    // =========================================================================
+    // STATE INITIALIZATION
+    // =========================================================================
+    payees!({}) |
+    balances!({}) |
+    pool!(0) |
+    totalShares!(0) |
+    totalDeposited!(0) |
+    locked!(false) |
+
+    // =========================================================================
+    // ADD PAYEE — register a payee with share weight
+    // =========================================================================
+    // Only before lock. JOIN: payees + totalShares + locked for atomicity.
+
+    contract SplitterAdmin(@"addPayee", @addr, @shares, ack) = {
+      for (@lck <- locked; @pays <- payees; @ts <- totalShares; @bals <- balances) {
+        match lck {
+          true => {
+            locked!(lck) | payees!(pays) | totalShares!(ts) | balances!(bals) |
+            ack!("error: shares are locked")
+          }
+          false => {
+            locked!(lck) |
+            match shares > 0 {
+              false => {
+                payees!(pays) | totalShares!(ts) | balances!(bals) |
+                ack!("error: shares must be positive")
+              }
+              true => {
+                match pays.contains(addr) {
+                  true => {
+                    payees!(pays) | totalShares!(ts) | balances!(bals) |
+                    ack!("error: payee already registered")
+                  }
+                  false => {
+                    payees!(pays.set(addr, shares)) |
+                    totalShares!(ts + shares) |
+                    balances!(bals.set(addr, 0)) |
+                    stdout!(("Event", "Splitter", "PayeeAdded", addr, shares)) |
+                    ack!(("ok", ts + shares))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // LOCK — make shares immutable
+    // =========================================================================
+
+    contract SplitterAdmin(@"lock", ack) = {
+      for (@lck <- locked; @ts <- totalShares) {
+        match lck {
+          true => {
+            locked!(lck) | totalShares!(ts) |
+            ack!("error: already locked")
+          }
+          false => {
+            match ts > 0 {
+              false => {
+                locked!(lck) | totalShares!(ts) |
+                ack!("error: must have at least one payee before locking")
+              }
+              true => {
+                locked!(true) | totalShares!(ts) |
+                stdout!(("Event", "Splitter", "Locked", ts)) |
+                ack!("ok")
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // DEPOSIT — add funds to the pool, distribute proportionally
+    // =========================================================================
+    // When funds are deposited, we immediately calculate each payee's share
+    // and add it to their owed balance. This avoids complex per-withdrawal
+    // calculations.
+    //
+    // JOIN: payees + balances + totalShares + totalDeposited + pool
+
+    contract Splitter(@"deposit", @amount, ack) = {
+      for (@pays <- payees; @bals <- balances; @ts <- totalShares; @td <- totalDeposited; @p <- pool) {
+        match amount > 0 {
+          false => {
+            payees!(pays) | balances!(bals) | totalShares!(ts) | totalDeposited!(td) | pool!(p) |
+            ack!("error: amount must be positive")
+          }
+          true => {
+            match ts > 0 {
+              false => {
+                payees!(pays) | balances!(bals) | totalShares!(ts) | totalDeposited!(td) | pool!(p) |
+                ack!("error: no payees registered")
+              }
+              true => {
+                // Distribute proportionally to each payee
+                // Since Rholang doesn't have map iteration, we store the deposit
+                // in the pool and calculate owed on withdrawal (lazy distribution).
+                // This is more gas-efficient and avoids iteration limitations.
+                payees!(pays) | balances!(bals) | totalShares!(ts) |
+                totalDeposited!(td + amount) |
+                pool!(p + amount) |
+                stdout!(("Event", "Splitter", "Deposited", amount, td + amount)) |
+                ack!(("ok", td + amount))
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // WITHDRAW — payee claims their proportional share
+    // =========================================================================
+    // Calculates: owed = (totalDeposited × payeeShares / totalShares) - alreadyPaid
+    // Uses lazy distribution: compute at withdrawal time.
+    //
+    // JOIN: payees + balances + totalShares + totalDeposited + pool
+
+    contract Splitter(@"withdraw", @payee, ack) = {
+      for (@pays <- payees; @bals <- balances; @ts <- totalShares; @td <- totalDeposited; @p <- pool) {
+        match pays.contains(payee) {
+          false => {
+            payees!(pays) | balances!(bals) | totalShares!(ts) | totalDeposited!(td) | pool!(p) |
+            ack!("error: not a registered payee")
+          }
+          true => {
+            new sharesCh, totalOwedCh, alreadyPaidCh, owedNowCh in {
+              sharesCh!(pays.get(payee)) |
+              for (@myShares <- sharesCh) {
+                // Total owed to this payee over all time
+                totalOwedCh!((td * myShares) / ts) |
+                for (@totalOwed <- totalOwedCh) {
+                  // Already paid = what they've withdrawn before
+                  alreadyPaidCh!(bals.get(payee)) |
+                  for (@alreadyPaid <- alreadyPaidCh) {
+                    owedNowCh!(totalOwed - alreadyPaid) |
+                    for (@owedNow <- owedNowCh) {
+                      match owedNow <= 0 {
+                        true => {
+                          payees!(pays) | balances!(bals) | totalShares!(ts) | totalDeposited!(td) | pool!(p) |
+                          ack!("error: nothing to withdraw")
+                        }
+                        false => {
+                          match owedNow <= p {
+                            false => {
+                              payees!(pays) | balances!(bals) | totalShares!(ts) | totalDeposited!(td) | pool!(p) |
+                              ack!("error: pool insufficient")
+                            }
+                            true => {
+                              payees!(pays) |
+                              balances!(bals.set(payee, alreadyPaid + owedNow)) |
+                              totalShares!(ts) | totalDeposited!(td) |
+                              pool!(p - owedNow) |
+                              stdout!(("Event", "Splitter", "Withdrawn", payee, owedNow)) |
+                              ack!(("ok", owedNow))
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // QUERIES
+    // =========================================================================
+
+    contract Splitter(@"getShares", @addr, ack) = {
+      for (@pays <- payees) {
+        payees!(pays) |
+        match pays.contains(addr) {
+          true  => { ack!(pays.get(addr)) }
+          false => { ack!(0) }
+        }
+      }
+    } |
+
+    contract Splitter(@"getOwed", @addr, ack) = {
+      for (@pays <- payees; @bals <- balances; @ts <- totalShares; @td <- totalDeposited) {
+        payees!(pays) | balances!(bals) | totalShares!(ts) | totalDeposited!(td) |
+        match pays.contains(addr) {
+          false => { ack!(0) }
+          true => {
+            new sharesCh, totalOwedCh, paidCh in {
+              sharesCh!(pays.get(addr)) |
+              for (@myShares <- sharesCh) {
+                match ts > 0 {
+                  false => { ack!(0) }
+                  true => {
+                    totalOwedCh!((td * myShares) / ts) |
+                    for (@totalOwed <- totalOwedCh) {
+                      paidCh!(bals.get(addr)) |
+                      for (@paid <- paidCh) {
+                        new resultCh in {
+                          resultCh!(totalOwed - paid) |
+                          for (@result <- resultCh) {
+                            match result > 0 {
+                              true  => { ack!(result) }
+                              false => { ack!(0) }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    contract Splitter(@"getTotalShares", ack) = {
+      for (@ts <- totalShares) {
+        totalShares!(ts) |
+        ack!(ts)
+      }
+    } |
+
+    contract Splitter(@"getTotalDeposited", ack) = {
+      for (@td <- totalDeposited) {
+        totalDeposited!(td) |
+        ack!(td)
+      }
+    } |
+
+    contract Splitter(@"getBalance", ack) = {
+      for (@p <- pool) {
+        pool!(p) |
+        ack!(p)
+      }
+    } |
+
+    contract Splitter(@"isLocked", ack) = {
+      for (@lck <- locked) {
+        locked!(lck) |
+        ack!(lck)
+      }
+    } |
+
+    // =========================================================================
+    // PUBLICATION
+    // =========================================================================
+
+    insertArbitrary!(bundle+{*Splitter}, *splitterUriCh) |
+    for (@splitterUri <- splitterUriCh) {
+      stdout!(("SplitterFacetURI", splitterUri))
+    } |
+
+    insertArbitrary!(bundle+{*SplitterAdmin}, *adminUriCh) |
+    for (@adminUri <- adminUriCh) {
+      stdout!(("SplitterAdminURI", adminUri))
+    } |
+
+    @"asi_splitter_v1"!(*Splitter)
+  }
+}

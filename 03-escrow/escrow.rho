@@ -1,0 +1,367 @@
+// ============================================================================
+// ASI Escrow — Two-Party Escrow with Arbiter for ASI:Chain DevNet
+// ============================================================================
+//
+// Full escrow implementation in Rholang:
+//   create (set parties), deposit (buyer funds), release (arbiter → seller),
+//   refund (arbiter → buyer), dispute (either party), partialRelease,
+//   timeout handling, getStatus, getBalance.
+//
+// ----------------------------------------------------------------------------
+// FEATURE SET
+// ----------------------------------------------------------------------------
+//   Creation         : create(buyer, seller, arbiter, amount, deadline)
+//   Deposit          : deposit(buyer, amount) — funds the escrow
+//   Release          : release(arbiter) — sends funds to seller
+//   Refund           : refund(arbiter) — returns funds to buyer
+//   Dispute          : dispute(party) — flags for arbiter review
+//   Partial Release  : partialRelease(arbiter, sellerAmt, buyerAmt)
+//   Timeout          : timeout(buyer) — auto-refund after deadline
+//   Query            : getStatus, getBalance, getParties
+//   Events           : stdout tuples for off-chain indexers
+//   Discovery        : registry + well-known channel @"asi_escrow_v1"
+//
+// ----------------------------------------------------------------------------
+// STATE MACHINE
+// ----------------------------------------------------------------------------
+//   "created" → "funded" → "released" | "refunded" | "disputed"
+//                                        "disputed" → "resolved"
+//
+// ----------------------------------------------------------------------------
+// INVARIANTS
+// ----------------------------------------------------------------------------
+//   I1. `state` channel always has exactly 1 message (the state map).
+//   I2. Conservation: deposited amount = released + refunded (no creation/loss).
+//   I3. Only arbiter can release/refund/partialRelease.
+//   I4. Only buyer/seller can dispute.
+//   I5. Timeout only valid after deadline and only by buyer.
+//   I6. State transitions are monotonic (no backward transitions).
+// ============================================================================
+
+new
+    Escrow, EscrowAdmin,
+    insertArbitrary(`rho:registry:insertArbitrary`),
+    stdout(`rho:io:stdout`),
+    escrowUriCh, adminUriCh
+in {
+  new state in {
+
+    // =========================================================================
+    // STATE INITIALIZATION
+    // =========================================================================
+    // Initial state: empty, waiting for creation
+    state!({"status": "uninitialized", "buyer": "", "seller": "", "arbiter": "", "amount": 0, "deposited": 0, "deadline": 0}) |
+
+    // =========================================================================
+    // CREATE — initialize escrow parameters
+    // =========================================================================
+
+    contract EscrowAdmin(@"create", @buyer, @seller, @arbiter, @amount, @deadline, ack) = {
+      for (@st <- state) {
+        match st.get("status") == "uninitialized" {
+          false => {
+            state!(st) |
+            ack!("error: escrow already initialized")
+          }
+          true => {
+            match amount > 0 {
+              false => {
+                state!(st) |
+                ack!("error: amount must be positive")
+              }
+              true => {
+                state!({"status": "created", "buyer": buyer, "seller": seller, "arbiter": arbiter, "amount": amount, "deposited": 0, "deadline": deadline}) |
+                stdout!(("Event", "Escrow", "Created", buyer, seller, arbiter, amount, deadline)) |
+                ack!("ok")
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // DEPOSIT — buyer funds the escrow
+    // =========================================================================
+
+    contract Escrow(@"deposit", @caller, @amount, ack) = {
+      for (@st <- state) {
+        match st.get("status") == "created" {
+          false => {
+            state!(st) |
+            ack!("error: escrow not in created state")
+          }
+          true => {
+            match caller == st.get("buyer") {
+              false => {
+                state!(st) |
+                ack!("error: only buyer can deposit")
+              }
+              true => {
+                match amount == st.get("amount") {
+                  false => {
+                    state!(st) |
+                    ack!("error: deposit must match escrow amount exactly")
+                  }
+                  true => {
+                    state!(st.set("status", "funded").set("deposited", amount)) |
+                    stdout!(("Event", "Escrow", "Deposited", caller, amount)) |
+                    ack!("ok")
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // RELEASE — arbiter releases funds to seller
+    // =========================================================================
+
+    contract Escrow(@"release", @caller, ack) = {
+      for (@st <- state) {
+        match st.get("status") == "funded" {
+          false => {
+            match st.get("status") == "disputed" {
+              false => {
+                state!(st) |
+                ack!("error: escrow not in funded or disputed state")
+              }
+              true => {
+                match caller == st.get("arbiter") {
+                  false => {
+                    state!(st) |
+                    ack!("error: only arbiter can release")
+                  }
+                  true => {
+                    state!(st.set("status", "released")) |
+                    stdout!(("Event", "Escrow", "Released", st.get("seller"), st.get("deposited"))) |
+                    ack!(("released", st.get("seller"), st.get("deposited")))
+                  }
+                }
+              }
+            }
+          }
+          true => {
+            match caller == st.get("arbiter") {
+              false => {
+                state!(st) |
+                ack!("error: only arbiter can release")
+              }
+              true => {
+                state!(st.set("status", "released")) |
+                stdout!(("Event", "Escrow", "Released", st.get("seller"), st.get("deposited"))) |
+                ack!(("released", st.get("seller"), st.get("deposited")))
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // REFUND — arbiter returns funds to buyer
+    // =========================================================================
+
+    contract Escrow(@"refund", @caller, ack) = {
+      for (@st <- state) {
+        match st.get("status") == "funded" {
+          false => {
+            match st.get("status") == "disputed" {
+              false => {
+                state!(st) |
+                ack!("error: escrow not in funded or disputed state")
+              }
+              true => {
+                match caller == st.get("arbiter") {
+                  false => {
+                    state!(st) |
+                    ack!("error: only arbiter can refund")
+                  }
+                  true => {
+                    state!(st.set("status", "refunded")) |
+                    stdout!(("Event", "Escrow", "Refunded", st.get("buyer"), st.get("deposited"))) |
+                    ack!(("refunded", st.get("buyer"), st.get("deposited")))
+                  }
+                }
+              }
+            }
+          }
+          true => {
+            match caller == st.get("arbiter") {
+              false => {
+                state!(st) |
+                ack!("error: only arbiter can refund")
+              }
+              true => {
+                state!(st.set("status", "refunded")) |
+                stdout!(("Event", "Escrow", "Refunded", st.get("buyer"), st.get("deposited"))) |
+                ack!(("refunded", st.get("buyer"), st.get("deposited")))
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // DISPUTE — buyer or seller flags for arbiter review
+    // =========================================================================
+
+    contract Escrow(@"dispute", @caller, ack) = {
+      for (@st <- state) {
+        match st.get("status") == "funded" {
+          false => {
+            state!(st) |
+            ack!("error: can only dispute when funded")
+          }
+          true => {
+            match (caller == st.get("buyer")) {
+              true => {
+                state!(st.set("status", "disputed")) |
+                stdout!(("Event", "Escrow", "Disputed", caller)) |
+                ack!("ok")
+              }
+              false => {
+                match caller == st.get("seller") {
+                  true => {
+                    state!(st.set("status", "disputed")) |
+                    stdout!(("Event", "Escrow", "Disputed", caller)) |
+                    ack!("ok")
+                  }
+                  false => {
+                    state!(st) |
+                    ack!("error: only buyer or seller can dispute")
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // PARTIAL RELEASE — arbiter splits funds between buyer and seller
+    // =========================================================================
+
+    contract Escrow(@"partialRelease", @caller, @sellerAmt, @buyerAmt, ack) = {
+      for (@st <- state) {
+        match st.get("status") == "disputed" {
+          false => {
+            state!(st) |
+            ack!("error: partial release only in disputed state")
+          }
+          true => {
+            match caller == st.get("arbiter") {
+              false => {
+                state!(st) |
+                ack!("error: only arbiter can partial release")
+              }
+              true => {
+                new totalCh in {
+                  totalCh!(sellerAmt + buyerAmt) |
+                  for (@total <- totalCh) {
+                    match total == st.get("deposited") {
+                      false => {
+                        state!(st) |
+                        ack!("error: sellerAmt + buyerAmt must equal deposited amount")
+                      }
+                      true => {
+                        state!(st.set("status", "resolved")) |
+                        stdout!(("Event", "Escrow", "PartialRelease", st.get("seller"), sellerAmt, st.get("buyer"), buyerAmt)) |
+                        ack!(("resolved", st.get("seller"), sellerAmt, st.get("buyer"), buyerAmt))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // TIMEOUT — buyer can claim refund after deadline
+    // =========================================================================
+    // NOTE: Rholang has no block.timestamp access. The deadline is checked
+    // against a caller-provided timestamp. In production, use a trusted oracle
+    // or block number as the time reference.
+
+    contract Escrow(@"timeout", @caller, @currentTime, ack) = {
+      for (@st <- state) {
+        match st.get("status") == "funded" {
+          false => {
+            state!(st) |
+            ack!("error: timeout only valid when funded")
+          }
+          true => {
+            match caller == st.get("buyer") {
+              false => {
+                state!(st) |
+                ack!("error: only buyer can trigger timeout")
+              }
+              true => {
+                match currentTime > st.get("deadline") {
+                  false => {
+                    state!(st) |
+                    ack!("error: deadline not yet passed")
+                  }
+                  true => {
+                    state!(st.set("status", "refunded")) |
+                    stdout!(("Event", "Escrow", "Timeout", st.get("buyer"), st.get("deposited"))) |
+                    ack!(("refunded", st.get("buyer"), st.get("deposited")))
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } |
+
+    // =========================================================================
+    // QUERIES
+    // =========================================================================
+
+    contract Escrow(@"getStatus", ack) = {
+      for (@st <- state) {
+        state!(st) |
+        ack!(st.get("status"))
+      }
+    } |
+
+    contract Escrow(@"getBalance", ack) = {
+      for (@st <- state) {
+        state!(st) |
+        ack!(st.get("deposited"))
+      }
+    } |
+
+    contract Escrow(@"getParties", ack) = {
+      for (@st <- state) {
+        state!(st) |
+        ack!((st.get("buyer"), st.get("seller"), st.get("arbiter")))
+      }
+    } |
+
+    // =========================================================================
+    // PUBLICATION
+    // =========================================================================
+
+    insertArbitrary!(bundle+{*Escrow}, *escrowUriCh) |
+    for (@escrowUri <- escrowUriCh) {
+      stdout!(("EscrowFacetURI", escrowUri))
+    } |
+
+    insertArbitrary!(bundle+{*EscrowAdmin}, *adminUriCh) |
+    for (@adminUri <- adminUriCh) {
+      stdout!(("EscrowAdminURI", adminUri))
+    } |
+
+    @"asi_escrow_v1"!(*Escrow)
+  }
+}

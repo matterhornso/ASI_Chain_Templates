@@ -1,0 +1,13 @@
+{
+  "name": "asi-template-nft",
+  "version": "1.0.0",
+  "description": "Non-Fungible Token (NFT) for ASI:Chain DevNet",
+  "type": "module",
+  "scripts": {
+    "deploy": "node deploy.mjs"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.9.0",
+    "@noble/hashes": "^1.7.0"
+  }
+}

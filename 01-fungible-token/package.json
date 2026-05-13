@@ -1,0 +1,13 @@
+{
+  "name": "asi-template-fungible-token",
+  "version": "1.0.0",
+  "description": "ERC20-equivalent fungible token for ASI:Chain DevNet",
+  "type": "module",
+  "scripts": {
+    "deploy": "node deploy.mjs"
+  },
+  "dependencies": {
+    "@noble/curves": "^1.9.0",
+    "@noble/hashes": "^1.7.0"
+  }
+}

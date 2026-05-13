@@ -1,0 +1,22 @@
+// invalid-some-none.rho
+// BUG: uses Some/None pattern matching which doesn't work on ASI:Chain DevNet
+// The analyzer should flag this as an error.
+
+new store in {
+  store!({}) |
+  contract @"get"(@key, ack) = {
+    for (@data <- store) {
+      store!(data) |
+      match data.get(key) {
+        Some(value) => { ack!(value) }
+        None => { ack!("not found") }
+      }
+    }
+  } |
+  contract @"set"(@key, @value, ack) = {
+    for (@data <- store) {
+      store!(data.set(key, value)) |
+      ack!("ok")
+    }
+  }
+}

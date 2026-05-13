@@ -1,0 +1,18 @@
+// invalid-let-in.rho
+// BUG: uses let...in syntax which is not supported on ASI:Chain DevNet
+// The analyzer should flag this as an error.
+
+new counter, stdout(`rho:io:stdout`) in {
+  counter!(0) |
+
+  contract @"compute"(@x, ack) = {
+    for (@n <- counter) {
+      let result = n + x
+      in {
+        counter!(result) |
+        stdout!(("Event", "Counter", "Computed", result)) |
+        ack!(result)
+      }
+    }
+  }
+}

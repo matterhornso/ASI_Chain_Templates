@@ -1,0 +1,25 @@
+// valid-minimal.rho
+// A minimal valid contract that should pass all analyzer checks.
+// Uses correct patterns: channel linearity, no banned syntax, proper events.
+
+new Counter, stdout(`rho:io:stdout`) in {
+  new count in {
+    // INVARIANT: count channel always holds exactly 1 message (integer)
+    count!(0) |
+
+    contract Counter(@"increment", ack) = {
+      for (@n <- count) {
+        count!(n + 1) |
+        stdout!(("Event", "Counter", "Increment", n + 1)) |
+        ack!(n + 1)
+      }
+    } |
+
+    contract Counter(@"get", ack) = {
+      for (@n <- count) {
+        count!(n) |
+        ack!(n)
+      }
+    }
+  }
+}

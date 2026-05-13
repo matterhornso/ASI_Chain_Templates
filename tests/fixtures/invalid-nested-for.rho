@@ -1,0 +1,20 @@
+// invalid-nested-for.rho
+// BUG: nested for instead of JOIN — creates race condition
+// The analyzer should flag this as a warning.
+
+new balances, totalSupply in {
+  balances!({}) |
+  totalSupply!(0) |
+
+  contract @"mint"(@addr, @amount, ack) = {
+    for (@bals <- balances) {
+      for (@supply <- totalSupply) {
+        // BUG: should be a JOIN: for (@bals <- balances; @supply <- totalSupply)
+        // Nested for creates a window where state is inconsistent
+        balances!(bals.set(addr, amount)) |
+        totalSupply!(supply + amount) |
+        ack!("ok")
+      }
+    }
+  }
+}

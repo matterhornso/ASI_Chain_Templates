@@ -1,0 +1,20 @@
+// invalid-missing-restore.rho
+// BUG: channel consumed but never restored — violates channel linearity
+// The analyzer should flag this as an error.
+
+new counter in {
+  counter!(0) |
+  contract @"increment"(ack) = {
+    for (@n <- counter) {
+      // BUG: counter is never restored on this path
+      // Should be: counter!(n + 1) | ack!(n + 1)
+      ack!(n + 1)
+    }
+  } |
+  contract @"get"(ack) = {
+    for (@n <- counter) {
+      counter!(n) |
+      ack!(n)
+    }
+  }
+}

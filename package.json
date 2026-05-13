@@ -1,0 +1,13 @@
+{
+  "name": "asi-chain-template-library",
+  "version": "1.0.0",
+  "description": "ASI:Chain Rholang Template Library — production-quality smart contract templates with testing and static analysis",
+  "type": "module",
+  "scripts": {
+    "test": "node tests/run-all.mjs",
+    "validate": "node tools/rholang-analyzer.mjs --all",
+    "validate:online": "node tools/rholang-analyzer.mjs --all --online"
+  },
+  "keywords": ["asi-chain", "rholang", "smart-contracts", "blockchain", "templates"],
+  "license": "MIT"
+}
